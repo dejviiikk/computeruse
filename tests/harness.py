@@ -27,6 +27,27 @@ user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_void_p]
 user32.SendMessageW.restype = ctypes.c_ssize_t
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+# STOP / Take over write a persistent automation lock; start from a clean settings folder and restore it at exit.
+import atexit
+_SET = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "computeruse")
+_SETTINGS_FILES = [os.path.join(_SET, "auto-lock.json"), os.path.join(_SET, "enabled.json")]
+_BACKUP = {f: open(f, "rb").read() for f in _SETTINGS_FILES if os.path.exists(f)}
+for _f in _BACKUP:
+    os.remove(_f)
+
+
+def _restore_settings():
+    for f in _SETTINGS_FILES:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+        if f in _BACKUP:
+            with open(f, "wb") as fh:
+                fh.write(_BACKUP[f])
+
+
+atexit.register(_restore_settings)
 ok_all = True
 QUICK = "--quick" in sys.argv
 NOTEPAD = os.path.normcase(os.path.realpath(shutil.which("notepad.exe")))
@@ -136,6 +157,49 @@ def edit_text(hwnd):
     return out[0] if out else ""
 
 
+def notepad_window_count():
+    n = []
+    EN = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(h, _):
+        if user32.IsWindowVisible(h):
+            p = wt.DWORD()
+            user32.GetWindowThreadProcessId(h, ctypes.byref(p))
+            hp = ctypes.windll.kernel32.OpenProcess(0x1000, False, p.value)
+            if hp:
+                b = ctypes.create_unicode_buffer(1024)
+                sz = wt.DWORD(1024)
+                ctypes.windll.kernel32.QueryFullProcessImageNameW(hp, 0, b, ctypes.byref(sz))
+                ctypes.windll.kernel32.CloseHandle(hp)
+                if os.path.normcase(os.path.realpath(b.value)) == NOTEPAD:
+                    n.append(h)
+        return True
+
+    user32.EnumWindows(EN(cb), 0)
+    return len(n)
+
+
+def place(hwnd, x=182, y=182, w=1440, h=759):
+    """Notepad remembers its last size/position; give every test window a known geometry."""
+    user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x14)  # SWP_NOZORDER | SWP_NOACTIVATE
+    time.sleep(0.3)
+
+
+CREATED_WINDOWS = []
+
+
+def kill_created_windows():
+    """Terminate only the Notepad processes that own windows this harness created."""
+    for hw_ in CREATED_WINDOWS:
+        p = wt.DWORD()
+        user32.GetWindowThreadProcessId(hw_, ctypes.byref(p))
+        if p.value:
+            hp = ctypes.windll.kernel32.OpenProcess(0x0001, False, p.value)  # PROCESS_TERMINATE
+            if hp:
+                ctypes.windll.kernel32.TerminateProcess(hp, 0)
+                ctypes.windll.kernel32.CloseHandle(hp)
+
+
 def panel_hwnd_of(pid):
     res = []
     EN = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -164,7 +228,7 @@ for tool, kw in (("request_session", {"apps": ["notepad.exe"]}), ("screenshot", 
 d.close()
 
 # ================================================================== B. main server
-srv = Server()
+srv = Server(COMPUTERUSE_TEST_LAUNCH_DELAY="2.5", COMPUTERUSE_TEST_UIA_DELAY="6")  # hooks only add delays
 tools = [t["name"] for t in srv.rpc("tools/list")["result"]["tools"]]
 check("tools/list has request_session and no start_session",
       "request_session" in tools and "start_session" not in tools, tools)
@@ -204,8 +268,6 @@ check("proposal does not self-approve over time", srv.status()["session"] == "in
 user_step("The panel shows Claude's request for %s - press 'Approve'" % NOTEPAD)
 check("user approved in panel", wait_for(lambda: srv.status()["session"] == "active"))
 check("approved set is exactly the approved path", srv.status()["approved_programs"] == [NOTEPAD], srv.status()["approved_programs"])
-err, txt, _ = srv.call("request_session", apps=["notepad.exe"])
-check("second proposal does not change active permissions", not err and srv.status()["approved_programs"] == [NOTEPAD])
 
 # ---- hostile window title -> window_state, values off by default
 evil = os.path.join(tmp, "a';ni pwned_flag;'&$(ni pwned2).txt")
@@ -220,11 +282,16 @@ def open_evil():
 
 w_evil = new_window_after(srv, open_evil)
 check("window with special-character title is visible to the server", w_evil and "pwned_flag" in w_evil["title"], w_evil)
+CREATED_WINDOWS.append(w_evil["hwnd"])
+place(w_evil["hwnd"])
 srv.call("focus_window", hwnd=w_evil["hwnd"])
 err, txt, _ = srv.call("window_state", hwnd=w_evil["hwnd"], max_elements=60)
 state = json.loads(txt) if not err else {}
 check("window_state works (new server instance, hostile title)", not err and state.get("elements"), txt)
 check("window_state: values NOT returned by default", all(e.get("value") is None for e in state.get("elements", [])) and state.get("values_included") is False)
+check("window_state: navigation names (the window title bar element) are still returned by default",
+      any(e.get("type") == "Window" and e.get("name") for e in state.get("elements", [])),
+      [e.get("type") for e in state.get("elements", [])][:12])
 check("window_state: document text is not leaked by default (also not via element names)",
       "secret-field-text" not in txt, txt[:100])
 err, txt, _ = srv.call("window_state", hwnd=w_evil["hwnd"], include_values=True)
@@ -236,6 +303,18 @@ if not QUICK:
     state = json.loads(txt) if not err else {}
     check("window_state returns field content only after consent", state.get("values_included") is True and
           "secret-field-text" in txt, txt[:100])
+resh = {}
+th = threading.Thread(target=lambda: resh.setdefault("r", srv.call("window_state", hwnd=w_evil["hwnd"], include_values=True, max_elements=60)))
+th.start()
+time.sleep(1.0)
+user_step("UNTICK the checkbox 'Allow Claude to read field values' within 5 seconds (a read is running)")
+th.join(40)
+err, txt, _ = resh["r"]
+check("consent withdrawn while window_state was running: everything withheld",
+      not err and json.loads(txt)["values_included"] is False and "secret-field-text" not in txt and "Consent changed" in txt,
+      "err=%s values_included=%s secret_leaked=%s note=%s" % (
+          err, json.loads(txt).get("values_included") if not err else None, "secret-field-text" in txt,
+          (json.loads(txt).get("note") if not err else txt)))
 flags = [f for d_ in (os.getcwd(), tmp, HERE) for f in ("pwned_flag", "pwned2") if os.path.exists(os.path.join(d_, f))]
 check("no injected command ran (no marker files)", not flags, flags)
 srv.call("press_key", combo="alt+f4")
@@ -247,6 +326,9 @@ if os.path.exists(OUT):
 wa = new_window_after(srv, lambda: srv.call("open_app", app="notepad.exe"))
 check("open_app starts the approved program (new window)", wa is not None, wa)
 A = wa["hwnd"]
+CREATED_WINDOWS.append(A)
+place(A)
+wa = [w for w in windows(srv) if w["hwnd"] == A][0]
 err, txt, _ = srv.call("focus_window", hwnd=A)
 check("focus_window", not err and json.loads(txt)["ok"], txt)
 err, txt, img = srv.call("screenshot", hwnd=A)
@@ -298,6 +380,8 @@ check("file content matches typed text (Czech diacritics)", content.strip() == T
 # ---- second window B: overlap, focus change
 wb = new_window_after(srv, lambda: srv.call("open_app", app="notepad.exe"))
 B = wb["hwnd"]
+CREATED_WINDOWS.append(B)
+place(B, 1500, 300, 380, 300)
 srv.call("focus_window", hwnd=A)
 err, txt, _ = srv.call("screenshot", hwnd=A)
 shot = json.loads(txt)
@@ -393,9 +477,28 @@ check("after give back: server continues",
       not err and wait_for(lambda: len(edit_text(A)) == n0 + 8, 10),  # Notepad drains its key queue asynchronously
       "%s (%d -> %d)" % (txt, n0, len(edit_text(A))))
 
-# ---- STOP with a running and a queued type_text
-user_step("a long text will be typed in 3 s and a second request queued - press STOP in the panel right away")
+# ---- Take over during open_app: a dedicated instance delays the launch by 25 s so a human can react
+tq = Server(COMPUTERUSE_TEST_LAUNCH_DELAY="25")
+wait_for(lambda: tq.status()["panel_ready"], 20)
+tq.call("request_session", apps=["notepad.exe"])
+user_step("(race instance) the panel's request is from a SECOND server: press 'Approve' for it (use the panel that shows 'Claude's request')")
+check("user approved the race instance", wait_for(lambda: tq.status()["session"] == "active"))
+before_n = notepad_window_count()
+res_o = {}
+to = threading.Thread(target=lambda: res_o.setdefault("r", tq.call("open_app", app="notepad.exe")))
+to.start()
+user_step("open_app is waiting for 25 s before launching: press 'Take over' now (in the same panel that you just approved)")
+check("user took over during open_app", wait_for(lambda: "paused" in tq.status()["session"], 22))
+to.join(40)
+err, txt, _ = res_o["r"]
 time.sleep(3)
+check("Take over during open_app: the launch was refused", err and ("paused" in txt.lower() or "stopped" in txt.lower()), txt)
+check("Take over during open_app: no new process/window started", notepad_window_count() == before_n,
+      "%d -> %d" % (before_n, notepad_window_count()))
+tq.close()
+time.sleep(1)
+
+# ---- STOP with a running and a queued type_text
 srv.call("focus_window", hwnd=A)
 srv.call("screenshot", hwnd=A)
 z0, q0 = edit_text(A).count("Z"), edit_text(A).count("Q")
@@ -405,6 +508,7 @@ t2 = threading.Thread(target=lambda: r2.setdefault("r", srv.call("type_text", te
 t1.start()
 time.sleep(0.4)
 t2.start()
+user_step("a long text is being typed NOW (about 12 s) and a second request is queued - press STOP in the panel now")
 check("user pressed STOP", wait_for(lambda: "stopped" in srv.status()["session"]))
 t1.join(40)
 t2.join(40)
@@ -442,6 +546,23 @@ user_step("press 'Approve' in the panel again (a new manual approval is required
 check("user approved the new session", wait_for(lambda: srv.status()["session"] == "active"))
 err, txt, _ = srv.call("type_text", text="x")
 check("old target is not reused: input needs focus_window first", err, txt)
+# a proposal made while a session is active must not change its permissions (done late on purpose: its
+# Approve button stays active in the panel and a stray click would change the session generation)
+err, txt, _ = srv.call("request_session", apps=["notepad.exe"])
+check("second proposal does not change active permissions", not err and srv.status()["approved_programs"] == [NOTEPAD])
+# revocation during open_app (same lock and generation as STOP / Take over): no process may start afterwards
+before_n = notepad_window_count()
+res_e = {}
+te = threading.Thread(target=lambda: res_e.setdefault("r", srv.call("open_app", app="notepad.exe")))
+te.start()
+time.sleep(0.8)
+srv.call("end_session")
+te.join(30)
+err, txt, _ = res_e["r"]
+time.sleep(4)
+check("revocation during open_app: the launch was refused", err, txt)
+check("revocation during open_app: no new process/window started", notepad_window_count() == before_n,
+      "%d -> %d" % (before_n, notepad_window_count()))
 srv.call("end_session")
 check("end_session revokes permissions", srv.status()["approved_programs"] == [] and srv.status()["session"] == "inactive")
 srv.close()
@@ -449,7 +570,7 @@ if p_evil:
     p_evil.poll()
 
 # ================================================================== C. new instance + panel close
-n = Server()
+n = Server(COMPUTERUSE_TEST_LAUNCH_DELAY="25")  # hook only delays the launch
 wait_for(lambda: n.status()["panel_ready"], 20)
 st = n.status()
 check("new server instance has no permissions from earlier sessions", st["session"] == "inactive" and st["approved_programs"] == [], st)
@@ -458,6 +579,16 @@ check("new instance: input rejected", err, txt)
 n.call("request_session", apps=["notepad.exe"])
 user_step("press 'Approve' once more (then the test closes the panel window itself)")
 check("user approved", wait_for(lambda: n.status()["session"] == "active"))
+n_before = notepad_window_count()
+res_s = {}
+user_step("(last instance) open_app is waiting for 25 s before launching: press STOP now")
+ts = threading.Thread(target=lambda: res_s.setdefault("r", n.call("open_app", app="notepad.exe")))
+ts.start()
+check("user pressed STOP during open_app", wait_for(lambda: "stopped" in n.status()["session"], 22))
+ts.join(40)
+err, txt, _ = res_s["r"]
+time.sleep(1)
+check("STOP during open_app: the launch was refused (nothing started)", err, txt)
 ph = panel_hwnd_of(n.p.pid)
 check("panel window found", ph is not None)
 if ph:
@@ -473,5 +604,6 @@ try:
 except Exception:
     check("calls after panel close fail", True)
 
+kill_created_windows()
 print("\nRESULT:", "ALL OK" if ok_all else "FAILURES", flush=True)
 sys.exit(0 if ok_all else 1)

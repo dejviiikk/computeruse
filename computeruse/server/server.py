@@ -22,7 +22,7 @@ that same window, and the screenshot matches window, geometry and session genera
 Nothing is logged: no screenshots, field values, typed text or clipboard (never used).
 COMPUTERUSE_AUDIT=1 writes only tool names to stderr.
 """
-import base64, ctypes, hashlib, json, os, shutil, struct, subprocess, sys, threading, time, zlib
+import base64, ctypes, hashlib, json, os, re, shutil, struct, subprocess, sys, threading, time, zlib
 from ctypes import wintypes as wt
 
 if sys.platform != "win32":
@@ -73,6 +73,190 @@ TRUSTED_ROOTS = [os.path.normcase(os.path.realpath(p)) for p in (
     os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramW6432")) if p]
 
 
+# ----------------------------------------------------------------- Local settings (auto mode)
+# Fixed location in the user's profile. Deliberately NOT configurable through environment variables or
+# project files: a cloned repository (or its .claude/settings.json) must not be able to point the server
+# at its own profiles or "enabled" records. Only code running as the user can write here; see README.
+SETTINGS_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "computeruse")
+PROFILES_DIR = os.path.join(SETTINGS_DIR, "profiles")
+ENABLED_FILE = os.path.join(SETTINGS_DIR, "enabled.json")  # {"profiles": {name: sha256 of the profile file}}
+LOCK_FILE = os.path.join(SETTINGS_DIR, "auto-lock.json")  # present after STOP / Take over until the user re-arms
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}\.txt$")
+AUTO_MAX_PROFILE_BYTES = 8192
+# Operations an auto profile may grant. click/scroll are deliberately not in this list: a global click or
+# shortcut can do anything inside an approved app and the server cannot verify what it targets.
+AUTO_OPERATIONS = {"open_app", "focus_window", "screenshot", "window_state", "type_text", "press_key",
+                   "write_window_text", "read_output"}
+# Keys an auto profile may allow (no Alt/Win/Ctrl+S/O/N/W/P/F-keys, no Esc).
+AUTO_KEYS = {"enter", "tab", "backspace", "delete", "home", "end", "left", "right", "up", "down", "pageup",
+             "pagedown", "ctrl+a", "ctrl+z", "ctrl+y"}
+# Test hooks: only ever add a delay (to make races deterministic); they cannot grant anything.
+TEST_LAUNCH_DELAY = min(float(os.environ.get("COMPUTERUSE_TEST_LAUNCH_DELAY", "0") or 0), 30.0)
+TEST_UIA_DELAY = min(float(os.environ.get("COMPUTERUSE_TEST_UIA_DELAY", "0") or 0), 10.0)
+
+
+def write_json_atomic(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def read_json_file(path, limit=AUTO_MAX_PROFILE_BYTES):
+    with open(path, "rb") as f:
+        raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("File is larger than %d bytes." % limit)
+    return raw, json.loads(raw.decode("utf-8"))
+
+
+def auto_lock_reason():
+    """Persistent: survives server restarts. Cleared only by a deliberate action in the panel."""
+    try:
+        with open(LOCK_FILE, "r", encoding="utf-8") as f:
+            return str(json.load(f).get("reason", "stop"))
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return "unreadable lock file"  # fail closed
+
+
+def set_auto_lock(reason):
+    try:
+        write_json_atomic(LOCK_FILE, {"reason": reason, "at": int(time.time())})
+    except Exception:
+        pass
+
+
+def clear_auto_lock(only_reason=None):
+    if only_reason and auto_lock_reason() != only_reason:
+        return
+    try:
+        os.remove(LOCK_FILE)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+
+
+def validate_profile(raw_obj, name):
+    """Strict schema. Raises ValueError. Returns the normalized profile."""
+    allowed_keys = {"name", "description", "apps", "operations", "keys", "max_seconds", "max_type_chars",
+                    "max_type_total", "output_dir"}
+    if not isinstance(raw_obj, dict) or set(raw_obj) - allowed_keys:
+        raise ValueError("Unknown or missing profile fields: %s" % sorted(set(raw_obj) - allowed_keys if isinstance(raw_obj, dict) else []))
+    if raw_obj.get("name") != name:
+        raise ValueError("Profile 'name' must equal the file name.")
+    apps = raw_obj.get("apps")
+    if not isinstance(apps, list) or not 1 <= len(apps) <= 4:
+        raise ValueError("'apps' must list 1-4 absolute .exe paths.")
+    paths = []
+    for a in apps:
+        if not isinstance(a, str) or not os.path.isabs(a):
+            raise ValueError("Every app must be an absolute path.")
+        p = norm(a)
+        if not p.endswith(".exe") or not os.path.isfile(p):
+            raise ValueError("Not an existing .exe: " + sanitize(p, 120))
+        if os.path.basename(p) in DENY_APPS:
+            raise ValueError("Program is on the deny list: " + os.path.basename(p))
+        paths.append(p)
+    ops = raw_obj.get("operations")
+    if not isinstance(ops, list) or not ops or set(ops) - AUTO_OPERATIONS:
+        raise ValueError("'operations' must be a non-empty subset of %s." % sorted(AUTO_OPERATIONS))
+    keys = raw_obj.get("keys", [])
+    if not isinstance(keys, list) or set(map(str, keys)) - AUTO_KEYS:
+        raise ValueError("'keys' may only contain: %s." % sorted(AUTO_KEYS))
+    if keys and "press_key" not in ops:
+        raise ValueError("'keys' requires the 'press_key' operation.")
+    ms = raw_obj.get("max_seconds", 120)
+    mt = raw_obj.get("max_type_chars", 500)
+    mtt = raw_obj.get("max_type_total", 2000)
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (ms, mt, mtt)) or not (
+            5 <= ms <= 600 and 1 <= mt <= MAX_TYPE and 1 <= mtt <= 20000):
+        raise ValueError("max_seconds must be 5-600; max_type_chars 1-%d; max_type_total 1-20000." % MAX_TYPE)
+    out_dir = None
+    if {"write_window_text", "read_output"} & set(ops):
+        od = raw_obj.get("output_dir")
+        if not isinstance(od, str) or not os.path.isabs(od) or not os.path.isdir(od):
+            raise ValueError("'output_dir' must be an existing absolute folder.")
+        out_dir = norm(od)
+        if any(out_dir == r or out_dir.startswith(r + os.sep) for r in TRUSTED_ROOTS):
+            raise ValueError("'output_dir' must not be inside the Windows or Program Files folders.")
+    elif raw_obj.get("output_dir"):
+        raise ValueError("'output_dir' is only valid with write_window_text/read_output.")
+    return {"name": name, "description": sanitize(raw_obj.get("description", ""), 200), "apps": paths,
+            "operations": sorted(set(ops)), "keys": sorted(set(map(str, keys))), "max_seconds": ms,
+            "max_type_chars": mt, "max_type_total": mtt, "output_dir": out_dir}
+
+
+def profile_state(name):
+    """('enabled'|'not enabled'|'changed since enabled'|'invalid', profile|None, sha|None, message)."""
+    if not PROFILE_NAME_RE.match(str(name)):
+        return "invalid", None, None, "Invalid profile name."
+    path = os.path.join(PROFILES_DIR, name + ".json")
+    try:
+        raw, obj = read_json_file(path)
+    except FileNotFoundError:
+        return "invalid", None, None, "Unknown profile."
+    except Exception as e:
+        return "invalid", None, None, "Unreadable profile: %s" % sanitize(e, 100)
+    sha = hashlib.sha256(raw).hexdigest()
+    try:
+        prof = validate_profile(obj, name)
+    except Exception as e:
+        return "invalid", None, sha, "Invalid profile: %s" % sanitize(e, 200)
+    try:
+        enabled = read_json_file(ENABLED_FILE)[1].get("profiles", {})
+    except FileNotFoundError:
+        enabled = {}
+    except Exception:
+        return "invalid", prof, sha, "Unreadable enabled.json; failing closed."
+    if name not in enabled:
+        return "not enabled", prof, sha, "Profile is not enabled. The user enables it once in the control panel."
+    if enabled[name] != sha:
+        return "changed since enabled", prof, sha, "The profile changed after it was enabled; the user must review and enable it again."
+    return "enabled", prof, sha, "ok"
+
+
+def _enabled_map():
+    try:
+        return dict(read_json_file(ENABLED_FILE)[1].get("profiles", {}))
+    except FileNotFoundError:
+        return {}
+
+
+def enable_profile(name, sha):
+    """Panel (main thread) only. Binds the enablement to the exact bytes of the profile file."""
+    if threading.current_thread() is not threading.main_thread():
+        raise PermissionError("Profiles can only be enabled from the control panel.")
+    profs = _enabled_map()
+    profs[name] = sha
+    write_json_atomic(ENABLED_FILE, {"profiles": profs})
+
+
+def disable_profile(name):
+    if threading.current_thread() is not threading.main_thread():
+        raise PermissionError("Profiles can only be disabled from the control panel.")
+    profs = _enabled_map()
+    profs.pop(name, None)
+    write_json_atomic(ENABLED_FILE, {"profiles": profs})
+    try:
+        S.auto_validate()  # a running session of that profile ends at once
+    except Stopped:
+        pass
+
+
+def list_profile_names():
+    try:
+        return sorted(f[:-5] for f in os.listdir(PROFILES_DIR) if f.endswith(".json") and PROFILE_NAME_RE.match(f[:-5]))
+    except FileNotFoundError:
+        return []
+    except Exception:
+        return []
+
+
 def audit(msg):
     if AUDIT:
         sys.stderr.write("[computeruse] " + msg + "\n")
@@ -107,9 +291,12 @@ class Session:
         self.generation = 0
         self.held = set()
         self.shot = None
-        self.target = None  # (hwnd, generation) last window Claude focused/captured
+        self.target = None  # {"hwnd","pid","path","gen"}: identity of the window Claude focused/captured
         self.allow_values = False  # panel checkbox: UIA field values may be returned
+        self.values_epoch = 0  # bumped whenever that consent changes; invalidates reads in flight
         self.proposal = None
+        self.auto = None  # running auto session: profile, deadline, counters, files created
+        self._auto_checked = 0.0
 
     # -- mutations that grant permission: panel (main thread) only
     def _require_panel_thread(self):
@@ -125,16 +312,56 @@ class Session:
                 self.allowed[p] = file_hash(p)
             self.generation += 1
             self.active, self.paused, self.locked = True, False, False
+            self.auto = None  # a manual session replaces any auto session
             self.shot = self.target = None
+
+    def start_auto(self, prof, sha, hashes):
+        """Start a session for an ENABLED profile without a click. Only reachable through
+        start_auto_session, which has verified the enablement; never grants anything beyond the profile."""
+        with self.lock:
+            if self.fatal:
+                raise PermissionError("Server refuses desktop control: " + self.fatal)
+            if self.active:
+                raise PermissionError("A session is already running; end it first.")
+            if self.locked or auto_lock_reason():
+                raise PermissionError("The user pressed STOP or Take over. Automatic start is locked until the "
+                                      "user presses 'Allow requests' in the panel.")
+            self.allowed = dict(hashes)
+            self.generation += 1
+            self.active, self.paused = True, False
+            self.allow_values = False
+            self.values_epoch += 1
+            self.shot = self.target = None
+            self.auto = {"profile": prof, "sha": sha, "deadline": time.time() + prof["max_seconds"],
+                         "typed_total": 0, "created": {}, "started": time.time()}
+            self._auto_checked = time.time()
+
+    def auto_validate(self):
+        """The enabled profile must still exist, be valid, unchanged and enabled. Else the session ends."""
+        with self.lock:
+            if not self.auto:
+                return
+            st = profile_state(self.auto["profile"]["name"])
+            if st[0] != "enabled" or st[2] != self.auto["sha"]:
+                self.stop(by_user=False)
+                raise Stopped("The automatic profile was changed or disabled; the session ended.")
+
+    def set_allow_values(self, on):
+        with self.lock:
+            self.allow_values = bool(on)
+            self.values_epoch += 1
 
     def stop(self, by_user=False):
         with self.lock:
             self.active = False
             self.paused = False
+            self.auto = None
             if by_user:
                 self.locked = True
+                set_auto_lock("stop")
             self.allowed = {}
             self.allow_values = False
+            self.values_epoch += 1
             if self.proposal and self.proposal["result"] is None:
                 self.proposal["result"] = "cancelled"
                 self.proposal["event"].set()
@@ -149,6 +376,10 @@ class Session:
                 self.paused = p
                 self.generation += 1
                 self.shot = self.target = None
+                if p and auto_lock_reason() is None:
+                    set_auto_lock("takeover")  # a restart during Take over must not resume automation
+                elif not p:
+                    clear_auto_lock("takeover")
         if p:
             release_all()
 
@@ -156,6 +387,7 @@ class Session:
         self._require_panel_thread()
         with self.lock:
             self.locked = False
+            clear_auto_lock()
 
     def status(self):
         with self.lock:
@@ -164,8 +396,9 @@ class Session:
             if self.locked:
                 return "stopped by user (locked)"
             if not self.active:
-                return "inactive"
-            return "paused (user has control)" if self.paused else "active"
+                return "inactive (automation locked: %s)" % auto_lock_reason() if auto_lock_reason() else "inactive"
+            base = "paused (user has control)" if self.paused else "active"
+            return base + (" [auto: %s]" % self.auto["profile"]["name"] if self.auto else "")
 
     def check(self, gen):
         with self.lock:
@@ -173,6 +406,13 @@ class Session:
                 raise Stopped("Server refuses desktop control: " + self.fatal)
             if time.time() - PANEL_BEAT[0] > HEARTBEAT_TIMEOUT:
                 raise Stopped("Control panel is not responding; desktop tools are locked.")
+            if self.auto and self.active:
+                if time.time() > self.auto["deadline"]:
+                    self.stop(by_user=False)
+                    raise Stopped("The time limit of the automatic profile was reached; the session ended.")
+                if time.time() - self._auto_checked >= 0.5:
+                    self._auto_checked = time.time()
+                    self.auto_validate()
             if not self.active or self.paused or gen != self.generation:
                 raise Stopped("Session was stopped or paused; input discarded.")
 
@@ -321,13 +561,29 @@ def guard_foreground(gen):
 def require_target(h, gen):
     """The window Claude last focused/captured must still be the foreground window."""
     t = S.target
-    if not t or t[0] != h or t[1] != gen:
+    if not t or t["hwnd"] != h or t["gen"] != gen:
         raise PermissionError("Focus or target changed; call focus_window and screenshot again.")
+    verify_target_identity(h)
 
 
 def set_target(h, gen):
+    """Remember the window AND the process behind it, so a recycled window handle is never trusted."""
+    path, _ = proc_info(win_pid(h))
     with S.lock:
-        S.target = (h, gen)
+        S.target = {"hwnd": h, "pid": win_pid(h), "path": path, "gen": gen}
+
+
+def verify_target_identity(target):
+    """Caller holds S.lock when this guards a send: the window must still be the same window of the same
+    process and that program must still be approved. Unknown identity => refuse."""
+    t = S.target
+    if not t or t["hwnd"] != target:
+        raise Stopped("Target window changed; action discarded.")
+    if not user32.IsWindow(target) or win_pid(target) != t["pid"]:
+        raise Stopped("Target window identity changed; action discarded.")
+    path, _ = proc_info(t["pid"])
+    if path is None or path != t["path"] or path not in S.allowed:
+        raise Stopped("Target program changed or is no longer approved; action discarded.")
 
 
 # ----------------------------------------------------------------- Screenshot (window content only)
@@ -440,6 +696,7 @@ def send_checked(gen, target, *inputs, before=None):
         S.check(gen)
         if user32.GetForegroundWindow() != target:
             raise Stopped("Focus changed away from the target window; remaining input discarded.")
+        verify_target_identity(target)
         if before:
             before()
         _send(*inputs)
@@ -549,6 +806,7 @@ def point_action(gen, target, sx, sy, inputs_list, delay=0.05):
             S.check(gen)
             if user32.GetForegroundWindow() != target:
                 raise Stopped("Focus changed away from the target window; action discarded.")
+            verify_target_identity(target)
             if root_at(sx, sy) != target:
                 raise PermissionError("Another window covers the target point (%s); refusing to click/scroll."
                                       % covering_info(sx, sy))
@@ -608,7 +866,7 @@ def _fg_summary():
     h = user32.GetForegroundWindow()
     path, _ = proc_info(win_pid(h)) if h else (None, None)
     if S.active and path in S.allowed and win_pid(h) != OWN_PID:
-        return {"hwnd": int(h), "program": path, "title": win_title(h)}
+        return {"hwnd": int(h), "program": path, "title": short_title(h)}
     return {"program": "(not an approved program)"}
 
 
@@ -620,8 +878,16 @@ def _proposal_view():
 
 
 def t_status(a, gen):
+    auto = S.auto
+    profiles = []
+    for n in list_profile_names():
+        st, prof, _, _ = profile_state(n)
+        profiles.append({"name": n, "state": st, "description": prof["description"] if prof else ""})
     return {"session": S.status(), "panel_ready": PANEL_READY.is_set(), "approved_programs": sorted(S.allowed),
             "proposal": _proposal_view(), "field_values_allowed": S.allow_values,
+            "auto": ({"profile": auto["profile"]["name"], "operations": auto["profile"]["operations"],
+                      "seconds_left": max(0, int(auto["deadline"] - time.time()))} if auto else None),
+            "automation_lock": auto_lock_reason(), "profiles": profiles,
             "foreground": _fg_summary(), "server_elevated": self_elevated()}
 
 
@@ -661,7 +927,7 @@ def t_end(a, gen):
 
 def t_list_windows(a, gen):
     S.check(gen)
-    return [{"hwnd": int(h), "program": p, "title": win_title(h), "rect": win_rect(h), "elevated": bool(el)}
+    return [{"hwnd": int(h), "program": p, "title": short_title(h), "rect": win_rect(h), "elevated": bool(el)}
             for h, p, el in allowed_windows()]
 
 
@@ -672,15 +938,24 @@ def t_open_app(a, gen):
     if len(cands) != 1:
         raise PermissionError("%s does not match exactly one approved program." % sanitize(want, 60))
     path = cands[0]
-    if not os.path.isfile(path) or file_hash(path) != S.allowed[path]:
-        raise PermissionError("The program file changed since you approved it; refusing to start it.")
-    subprocess.Popen([path], close_fds=True)  # exact approved path, no model-supplied arguments, no shell
+    if not os.path.isfile(path):
+        raise PermissionError("The approved program no longer exists.")
+    digest = file_hash(path)  # hashing happens OUTSIDE the lock, so it can never delay STOP
+    if TEST_LAUNCH_DELAY:
+        time.sleep(TEST_LAUNCH_DELAY)  # test hook: widens the window between hashing and launching
+    with S.lock:  # the lock STOP / Take over / expiry take: launch and revocation have one strict order
+        S.check(gen)  # generation, active, not paused, panel responsive, time limit, profile still enabled
+        if not PANEL_READY.is_set() or path not in S.allowed:
+            raise PermissionError("The program is not (or no longer) approved.")
+        if S.allowed[path] != digest or not os.path.isfile(path):
+            raise PermissionError("The program file changed since you approved it; refusing to start it.")
+        subprocess.Popen([path], close_fds=True)  # exact approved path, no model-supplied arguments, no shell
     for _ in range(40):
         time.sleep(0.25)
         S.check(gen)
         w = [x for x in allowed_windows() if x[1] == path]
         if w:
-            return {"ok": True, "windows": [{"hwnd": int(h), "title": win_title(h)} for h, _, _ in w]}
+            return {"ok": True, "windows": [{"hwnd": int(h), "title": short_title(h)} for h, _, _ in w]}
     return {"ok": False, "error": "No window appeared within 10 s."}
 
 
@@ -702,6 +977,12 @@ def bring_to_front(h):
 
 def t_focus(a, gen):
     h = pick_window(a, gen)
+    # Raising a window sends synchronous messages to other windows, including this panel, whose thread
+    # takes S.lock: holding S.lock across SetForegroundWindow would deadlock. So: verify under the lock,
+    # release, act, verify again. Raising a window is not input; a request issued just before STOP can still
+    # complete, and STOP does not lower the window again.
+    with S.lock:
+        guard_window(h, gen)
     if user32.IsIconic(h):
         user32.ShowWindow(h, 9)
     bring_to_front(h)
@@ -710,8 +991,11 @@ def t_focus(a, gen):
     with S.lock:
         S.check(gen)
         S.shot = None  # focus change invalidates any earlier screenshot
-        S.target = (h, gen) if ok else None
-    return {"ok": ok, "hwnd": int(h), "title": win_title(h),
+        if ok:
+            set_target(h, gen)
+        else:
+            S.target = None
+    return {"ok": ok, "hwnd": int(h), "title": short_title(h),
             "note": None if ok else "Windows refused to bring the window forward; ask the user to click it."}
 
 
@@ -735,8 +1019,8 @@ def t_screenshot(a, gen):
             raise Stopped("Window moved or lost focus while capturing; take a new screenshot.")
         path, _ = proc_info(win_pid(h))
         S.shot = {"hwnd": h, "rect": rect, "scale": sc, "w": ow, "h": oh, "gen": gen, "path": path}
-        S.target = (h, gen)
-    meta = {"hwnd": int(h), "title": win_title(h), "width": ow, "height": oh, "scale": sc,
+        set_target(h, gen)
+    meta = {"hwnd": int(h), "title": short_title(h), "width": ow, "height": oh, "scale": sc,
             "coordinates": "x,y are pixels of this screenshot (window content only)"}
     return ("image", png, meta)
 
@@ -771,6 +1055,15 @@ def t_type(a, gen):
     text = str(a["text"])
     if len(text) > MAX_TYPE:
         raise ValueError("Text is longer than %d characters." % MAX_TYPE)
+    with S.lock:
+        auto = S.auto
+        if auto:  # automatic session: per-call and total limits from the user's profile
+            prof = auto["profile"]
+            if len(text) > prof["max_type_chars"]:
+                raise PermissionError("The automatic profile allows at most %d characters per call." % prof["max_type_chars"])
+            if auto["typed_total"] + len(text) > prof["max_type_total"]:
+                raise PermissionError("The automatic profile's total typing limit (%d) would be exceeded." % prof["max_type_total"])
+            auto["typed_total"] += len(text)
     with INPUT_LOCK:
         h = guard_foreground(gen)
         require_target(h, gen)
@@ -783,11 +1076,117 @@ def t_type(a, gen):
 
 
 def t_key(a, gen):
+    combo = str(a["combo"])
+    auto = S.auto
+    if auto and combo.replace(" ", "").lower() not in auto["profile"]["keys"]:
+        raise PermissionError("The key combination is not allowed by the automatic profile (%s)." %
+                              (", ".join(auto["profile"]["keys"]) or "none"))
     with INPUT_LOCK:
         h = guard_foreground(gen)
         require_target(h, gen)
-        press_combo(parse_combo(str(a["combo"])), gen, h)
+        press_combo(parse_combo(combo), gen, h)
     return {"ok": True}
+
+
+# ---- server-side operations of automatic sessions (no window, no dialog)
+RESERVED_NAMES = {"con", "prn", "aux", "nul"} | {"com%d" % i for i in range(1, 10)} | {"lpt%d" % i for i in range(1, 10)}
+SMTO_ABORTIFHUNG = 0x2
+user32.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_void_p, wt.UINT, wt.UINT, ctypes.c_void_p]
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+
+def read_edit_text(hwnd):
+    """Text of the first standard edit control of a window (WM_GETTEXT). Server-side only."""
+    found = []
+    EN = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(w, _):
+        c = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(w, c, 64)
+        if c.value in ("Edit", "RICHEDIT50W", "RichEdit20W") and not found:
+            found.append(w)
+        return True
+
+    user32.EnumChildWindows(hwnd, EN(cb), 0)
+    if not found:
+        raise ValueError("This window has no standard edit control the server can read.")
+    res = ctypes.c_size_t(0)
+    ok = user32.SendMessageTimeoutW(found[0], 0x000E, 0, None, SMTO_ABORTIFHUNG, 2000, ctypes.byref(res))  # WM_GETTEXTLENGTH
+    if not ok or res.value > 20000:
+        raise ValueError("The edit control did not answer or its text is longer than 20000 characters.")
+    buf = ctypes.create_unicode_buffer(res.value + 1)
+    ok = user32.SendMessageTimeoutW(found[0], 0x000D, res.value + 1, ctypes.addressof(buf), SMTO_ABORTIFHUNG, 2000,
+                                    ctypes.byref(ctypes.c_size_t(0)))  # WM_GETTEXT
+    if not ok:
+        raise ValueError("The edit control did not answer.")
+    return buf.value
+
+
+def _output_target(name):
+    auto = S.auto
+    if not auto or not auto["profile"]["output_dir"]:
+        raise PermissionError("Only available in an automatic session whose profile has an output folder.")
+    name = str(name)
+    if not OUTPUT_NAME_RE.match(name) or name[:-4].split(".")[0].lower() in RESERVED_NAMES:
+        raise ValueError("name must look like NAME.txt (letters, digits, dot, underscore, hyphen; no folders).")
+    out_dir = auto["profile"]["output_dir"]
+    if not os.path.isdir(out_dir) or norm(out_dir) != out_dir:
+        raise PermissionError("The output folder changed or no longer exists.")
+    return auto, name, out_dir, os.path.join(out_dir, name)
+
+
+def t_write_window_text(a, gen):
+    """Window part: the text was typed into the approved window by SendInput. Server part: this operation reads
+    that window's edit control directly and creates ONE NEW file in the profile's folder. It never overwrites."""
+    auto, name, out_dir, target_path = _output_target(a["name"])
+    h = guard_foreground(gen)
+    require_target(h, gen)
+    text = read_edit_text(h)
+    data = text.encode("utf-8")
+    with S.lock:
+        S.check(gen)
+        if len(auto["created"]) >= 5:
+            raise PermissionError("At most 5 files per automatic session.")
+        if norm(os.path.dirname(target_path)) != out_dir:
+            raise PermissionError("Path escapes the output folder.")
+        try:
+            fd = os.open(target_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # fails if it exists: no overwrite
+        except FileExistsError:
+            raise PermissionError("The file already exists; overwriting is not allowed.")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        auto["created"][name] = {"path": target_path, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    return {"ok": True, "path": target_path, "characters": len(text), "bytes": len(data),
+            "sha256": auto["created"][name]["sha256"]}
+
+
+def t_read_output(a, gen):
+    auto, name, out_dir, target_path = _output_target(a["name"])
+    S.check(gen)
+    rec = auto["created"].get(name)
+    if not rec:
+        raise PermissionError("Only files created in this session can be read back.")
+    with open(target_path, "rb") as f:
+        data = f.read(20001)
+    return {"path": target_path, "exists": True, "bytes": len(data), "sha256_matches": hashlib.sha256(data).hexdigest() == rec["sha256"],
+            "content": data.decode("utf-8", "replace")}
+
+
+def t_start_auto(a, gen):
+    name = str(a["profile"])
+    if S.active:
+        raise PermissionError("A session is already running; end it first.")
+    if S.locked or auto_lock_reason():
+        raise PermissionError("The user pressed STOP or Take over. Automatic start is locked until the user presses "
+                              "'Allow requests' in the control panel. Do not retry.")
+    state, prof, sha, msg = profile_state(name)
+    if state != "enabled":
+        raise PermissionError("Profile '%s' cannot be started (%s): %s" % (sanitize(name, 40), state, msg))
+    hashes = {p: file_hash(p) for p in prof["apps"]}  # outside the lock
+    S.start_auto(prof, sha, hashes)
+    return {"ok": True, "profile": prof["name"], "approved_programs": prof["apps"], "operations": prof["operations"],
+            "keys": prof["keys"], "output_dir": prof["output_dir"], "expires_in_seconds": prof["max_seconds"],
+            "note": "Automatic session: no panel clicks needed. STOP or Take over in the panel ends it at once."}
 
 
 def t_scroll(a, gen):
@@ -825,37 +1224,62 @@ ConvertTo-Json -InputObject @($out) -Depth 4 -Compress
 """
 
 
-CONTENT_TYPES = {"Edit", "Document", "Pane"}
+# Without the user's consent only elements that are needed to NAVIGATE keep a name. Text, list items,
+# documents, edit boxes, panes and groups can carry content (message text, file names, document text), so
+# their names are withheld too; identifiers must look like identifiers.
+NAV_TYPES = {"Button", "MenuItem", "Menu", "MenuBar", "TabItem", "Tab", "CheckBox", "RadioButton", "ComboBox",
+             "SplitButton", "ToolBar", "TitleBar", "Window", "ScrollBar", "Slider", "Spinner", "Header",
+             "HeaderItem", "StatusBar", "ProgressBar"}
+ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,40}$")
+
+
+def short_title(h):
+    return sanitize(win_title(h), 80)
 
 
 def t_window_state(a, gen):
     h = pick_window(a, gen)
     mx = max(1, min(int(a.get("max_elements", 120)), 400))
     want_values = bool(a.get("include_values"))
-    values_on = want_values and S.allow_values
-    env = dict(os.environ, CU_HWND=str(int(h)), CU_MAX=str(mx), CU_VALUES="1" if values_on else "0")
+    with S.lock:
+        epoch = S.values_epoch
+        read_values = want_values and S.allow_values
+    env = dict(os.environ, CU_HWND=str(int(h)), CU_MAX=str(mx), CU_VALUES="1" if read_values else "0")
     p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", UIA_PS],
                        capture_output=True, env=env, timeout=25)
+    if TEST_UIA_DELAY:
+        time.sleep(TEST_UIA_DELAY)  # test hook: lets a test change the consent while a read is in flight
     S.check(gen)
     if p.returncode != 0:
         raise RuntimeError("UI Automation failed: " + p.stderr.decode("utf-8", "replace").strip()[:300])
     out = p.stdout.decode("utf-8", "replace").strip()
     els = json.loads(out) if out else []
+    # The consent is evaluated AFTER the read, under the lock that consent changes take: a read that was
+    # started with consent but finishes after the user withdrew it is returned with everything withheld.
+    with S.lock:
+        S.check(gen)
+        values_on = read_values and S.allow_values and S.values_epoch == epoch
+    withdrawn = read_values and not values_on
     for e in els:
-        # never a value for a password field; no values at all without the user's consent
         if e.get("password") or not values_on:
-            e["value"] = None
-        # Some apps (classic Notepad) expose the document text as the NAME of an Edit/Document/Pane
-        # element. Without consent those names are redacted, and any other name is capped.
-        if e.get("password") or (not values_on and e.get("type") in CONTENT_TYPES):
-            e["name"] = None
-            e["redacted"] = True
-        elif not values_on and isinstance(e.get("name"), str) and len(e["name"]) > 120:
-            e["name"] = e["name"][:120] + "..."
+            e["value"] = None  # never for password fields; never without consent
+        if e.get("password"):
+            e["name"], e["redacted"] = None, True
+        elif not values_on:
+            if e.get("type") not in NAV_TYPES:
+                e["name"], e["redacted"] = None, True
+            elif isinstance(e.get("name"), str) and len(e["name"]) > 80:
+                e["name"] = e["name"][:80] + "..."
+            if not (isinstance(e.get("id"), str) and ID_RE.match(e["id"])):
+                e["id"] = None
     note = "Element rects are screen coordinates; use screenshot coordinates for click."
     if want_values and not values_on:
-        note += " Field values were NOT returned: the user has not enabled 'Allow reading field values' in the panel."
-    return {"hwnd": int(h), "title": win_title(h), "rect": list(win_rect(h)),
+        note += " Field values were NOT returned: the user has not enabled (or has withdrawn) 'Allow reading field values' in the panel."
+    if withdrawn:
+        note += " Consent changed while the read was running; everything was withheld."
+    if not values_on:
+        note += " Names of text, list, document, edit and pane elements are withheld without that consent."
+    return {"hwnd": int(h), "title": short_title(h), "rect": list(win_rect(h)),
             "foreground": user32.GetForegroundWindow() == h, "values_included": values_on,
             "elements": els, "note": note}
 
@@ -900,7 +1324,21 @@ TOOLS = {
     "scroll": ("Mouse-wheel scroll at a point of the latest screenshot.",
                _obj(dict(PT, direction={"type": "string", "enum": ["up", "down"]}, clicks={"type": "integer"}), ["x", "y"]), t_scroll, True),
     "wait": ("Wait up to 10 s; interrupted by STOP.", _obj({"seconds": {"type": "number"}}), t_wait, True),
+    "start_auto_session": ("Start a session from a profile the USER has enabled once in the panel (no clicks). Only "
+                           "the operations, programs, limits and folder of that profile are possible. Refused when "
+                           "the profile is unknown, not enabled, changed since enabling, or after STOP / Take over.",
+                           _obj({"profile": {"type": "string"}}, ["profile"]), t_start_auto, False),
+    "write_window_text": ("Automatic sessions only: the SERVER reads the text of the focused approved window's edit "
+                          "control and creates one NEW .txt file in the profile's output folder. Never overwrites.",
+                          _obj({"name": {"type": "string"}}, ["name"]), t_write_window_text, True),
+    "read_output": ("Automatic sessions only: read back a file created in this session (path, size, content).",
+                    _obj({"name": {"type": "string"}}, ["name"]), t_read_output, True),
 }
+# Tools an automatic session may call, mapped to the profile operation that must be granted.
+AUTO_TOOL_OP = {"open_app": "open_app", "focus_window": "focus_window", "screenshot": "screenshot",
+                "window_state": "window_state", "type_text": "type_text", "press_key": "press_key",
+                "write_window_text": "write_window_text", "read_output": "read_output"}
+AUTO_ALWAYS = {"session_status", "end_session", "list_windows", "wait", "start_auto_session"}
 
 
 def call_tool(name, args):
@@ -919,6 +1357,17 @@ def call_tool(name, args):
         if needs_session and not S.active:
             raise PermissionError("The user pressed STOP. Do not continue." if S.locked else
                                   "No active session. Call request_session; the user must approve it in the panel.")
+        auto = S.auto
+        if auto and name not in AUTO_ALWAYS:
+            # enforced here, in the server: an automatic session can only do what its profile grants
+            op = AUTO_TOOL_OP.get(name)
+            if op is None:
+                raise PermissionError("'%s' is not available in an automatic session (manual sessions only)." % name)
+            if op not in auto["profile"]["operations"]:
+                raise PermissionError("The automatic profile '%s' does not allow the operation '%s'." %
+                                      (auto["profile"]["name"], op))
+        if name in ("write_window_text", "read_output") and not auto:
+            raise PermissionError("Only available in an automatic session whose profile has an output folder.")
     with S.lock:
         gen = S.generation
     audit("tool " + name)
@@ -941,9 +1390,10 @@ def handle(m):
         pv = (m.get("params") or {}).get("protocolVersion", "2025-06-18")
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": pv, "capabilities": {"tools": {}},
-            "serverInfo": {"name": "computeruse-desktop", "version": "0.3.0"},
-            "instructions": "Call request_session to propose programs; the user approves in the panel. "
-                            "This server is not a sandbox."}})
+            "serverInfo": {"name": "computeruse-desktop", "version": "0.4.0"},
+            "instructions": "Call request_session to propose programs; the user approves in the panel. If the user "
+                            "enabled an automatic profile, start_auto_session starts it without clicks. This server "
+                            "is not a sandbox."}})
     elif method == "tools/list":
         send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
             {"name": n, "description": t[0], "inputSchema": t[1]} for n, t in TOOLS.items()]}})
@@ -1045,11 +1495,56 @@ def run_panel():
     val_var = tk.BooleanVar(value=False)
 
     def on_val():
-        with S.lock:
-            S.allow_values = bool(val_var.get())
+        S.set_allow_values(val_var.get())
 
     tk.Checkbutton(root, text="Allow Claude to read field values (UI Automation; never password fields)",
                    variable=val_var, command=on_val).pack(anchor="w", **pad)
+
+    # ---- automatic profiles (opt-in; manual approval stays the default)
+    af = tk.LabelFrame(root, text="Automatic profiles (off by default - enabling one lets Claude start it without clicks)")
+    af.pack(fill="x", **pad)
+    prof_list = tk.Listbox(af, height=3, width=86, exportselection=False)
+    prof_list.pack(**pad)
+    prof_shown = [None]
+    af_btn = tk.Frame(af)
+    af_btn.pack(**pad)
+
+    def selected_profile():
+        sel = prof_list.curselection()
+        return list_profile_names()[sel[0]] if sel and sel[0] < len(list_profile_names()) else None
+
+    def do_enable():
+        name = selected_profile()
+        if not name:
+            messagebox.showinfo("Automatic profile", "Select a profile first.", parent=root)
+            return
+        state, prof, sha, msg = profile_state(name)
+        if prof is None:
+            messagebox.showerror("Cannot enable", msg, parent=root)
+            return
+        if state == "enabled":
+            messagebox.showinfo("Automatic profile", "Already enabled.", parent=root)
+            return
+        text = ("Profile: %s\n%s\n\nPrograms (exact paths):\n  %s\n\nOperations: %s\nKeys: %s\n"
+                "Time limit: %d s   Typing limit: %d per call, %d total\nOutput folder: %s\n\n"
+                "If you enable this, Claude can start this session WITHOUT any click in this panel, as often as it "
+                "asks, until you press STOP or Take over. Changing the profile file switches it off again. This is not "
+                "a sandbox: the programs run with your rights.\n\nEnable it?" % (
+                    prof["name"], prof["description"] or "(no description)", "\n  ".join(prof["apps"]),
+                    ", ".join(prof["operations"]), ", ".join(prof["keys"]) or "none", prof["max_seconds"],
+                    prof["max_type_chars"], prof["max_type_total"], prof["output_dir"] or "none"))
+        if messagebox.askokcancel("Enable automatic profile?", text, parent=root):
+            enable_profile(name, sha)
+        update(once=True)
+
+    def do_disable():
+        name = selected_profile()
+        if name:
+            disable_profile(name)
+        update(once=True)
+
+    tk.Button(af_btn, text="Review and enable...", command=do_enable, width=22).pack(side="left", padx=4)
+    tk.Button(af_btn, text="Disable", command=do_disable, width=12).pack(side="left", padx=4)
 
     fr = tk.Frame(root)
     fr.pack(**pad)
@@ -1076,16 +1571,42 @@ def run_panel():
 
     def update(once=False):
         PANEL_BEAT[0] = time.time()
+        try:  # automatic session: time limit and profile integrity are enforced even when Claude is idle
+            if S.auto:
+                S.auto_validate()
+                with S.lock:
+                    if S.auto and time.time() > S.auto["deadline"]:
+                        S.stop(by_user=False)
+        except Stopped:
+            pass
         s = S.status()
-        st.config(text="Session: " + s, fg="#2e7d32" if s == "active" else ("#555" if s == "inactive" else "#b71c1c"))
+        st.config(text="Session: " + s, fg="#2e7d32" if s.startswith("active") else ("#555" if s.startswith("inactive") else "#b71c1c"))
+        auto = S.auto
         if S.active:
             fg = _fg_summary()
-            tg.config(text="Target: %s | window: %s\nApproved programs: %s" % (
-                os.path.basename(fg.get("program", "")), fg.get("title", "")[:40], "; ".join(sorted(S.allowed))))
-        elif S.locked:
-            tg.config(text="Locked after STOP: Claude's requests are refused until you press 'Allow requests'.")
+            head = ("AUTOMATIC session, profile '%s', %d s left\n" % (
+                auto["profile"]["name"], max(0, int(auto["deadline"] - time.time()))) if auto else "")
+            tg.config(text="%sTarget: %s | window: %s\nApproved programs: %s" % (
+                head, os.path.basename(fg.get("program", "")), fg.get("title", "")[:40], "; ".join(sorted(S.allowed))))
+        elif S.locked or auto_lock_reason():
+            tg.config(text="Locked after STOP / Take over: Claude's requests and automatic starts are refused "
+                           "until you press 'Allow requests'.")
         else:
             tg.config(text="No session. Claude has no permissions.")
+        names = list_profile_names()
+        shown = [(n, profile_state(n)[0]) for n in names]
+        if shown != prof_shown[0]:  # redraw only on change so the selection is not lost
+            prof_shown[0] = shown
+            sel = prof_list.curselection()
+            prof_list.delete(0, "end")
+            for n, state in shown:
+                prof_list.insert("end", "%s  -  %s" % (n, state.upper()))
+            if sel and sel[0] < len(shown):
+                prof_list.selection_set(sel[0])
+            elif shown:
+                prof_list.selection_set(0)  # the first profile is preselected
+            if not shown:
+                prof_list.insert("end", "(no profiles in %s)" % PROFILES_DIR)
         p = S.proposal
         pending = bool(p and p["result"] is None)
         if pending:

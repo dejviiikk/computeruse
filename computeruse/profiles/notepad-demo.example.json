@@ -1,0 +1,11 @@
+{
+  "name": "notepad-demo",
+  "description": "Example: open Notepad, type text, let the server save it as ONE NEW .txt file in a test folder, read it back.",
+  "apps": ["C:\\Windows\\System32\\notepad.exe"],
+  "operations": ["open_app", "focus_window", "window_state", "type_text", "write_window_text", "read_output"],
+  "keys": [],
+  "max_seconds": 120,
+  "max_type_chars": 500,
+  "max_type_total": 2000,
+  "output_dir": "C:\\Users\\YOUR-NAME\\Documents\\computeruse-output"
+}
