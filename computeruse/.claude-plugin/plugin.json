@@ -1,8 +1,8 @@
 {
   "name": "computeruse",
   "displayName": "Computer Use (Windows)",
-  "version": "0.2.0",
-  "description": "Lets Claude operate approved Windows desktop apps in Claude Desktop: built-in Computer Use first, plus a local MCP fallback server with a visible Take over / STOP panel.",
+  "version": "0.3.0",
+  "description": "Lets Claude operate Windows desktop apps you approve: built-in Computer Use first, plus a local MCP fallback server with a manual-approval panel (Approve / Take over / STOP). Not a sandbox.",
   "author": { "name": "dejviiikk" },
   "homepage": "https://github.com/dejviiikk/computeruse",
   "repository": "https://github.com/dejviiikk/computeruse",
