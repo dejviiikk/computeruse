@@ -1,0 +1,11 @@
+{
+  "name": "computeruse",
+  "displayName": "Computer Use (Windows)",
+  "version": "0.2.0",
+  "description": "Lets Claude operate approved Windows desktop apps in Claude Desktop: built-in Computer Use first, plus a local MCP fallback server with a visible Take over / STOP panel.",
+  "author": { "name": "dejviiikk" },
+  "homepage": "https://github.com/dejviiikk/computeruse",
+  "repository": "https://github.com/dejviiikk/computeruse",
+  "license": "MIT",
+  "keywords": ["computer-use", "windows", "desktop", "mcp", "automation"]
+}

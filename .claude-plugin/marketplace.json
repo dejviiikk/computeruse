@@ -1,0 +1,12 @@
+{
+  "name": "computeruse-local",
+  "description": "Lokální marketplace pro plugin computeruse",
+  "owner": { "name": "local" },
+  "plugins": [
+    {
+      "name": "computeruse",
+      "source": "./computeruse",
+      "description": "Ovládání schválených desktopových aplikací na Windows se zastavením a převzetím ovládání"
+    }
+  ]
+}
