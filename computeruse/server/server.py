@@ -333,7 +333,7 @@ class Session:
             self.values_epoch += 1
             self.shot = self.target = None
             self.auto = {"profile": prof, "sha": sha, "deadline": time.time() + prof["max_seconds"],
-                         "typed_total": 0, "created": {}, "started": time.time()}
+                         "typed_total": 0, "created": {}, "pids": set(), "started": time.time()}
             self._auto_checked = time.time()
 
     def auto_validate(self):
@@ -526,7 +526,8 @@ def allowed_windows():
     def cb(h, _):
         if user32.IsWindowVisible(h) and win_title(h) and win_pid(h) != OWN_PID:
             path, elev = proc_info(win_pid(h))
-            if path in S.allowed:
+            auto = S.auto
+            if path in S.allowed and (not auto or win_pid(h) in auto["pids"]):
                 out.append((h, path, elev))
         return True
 
@@ -544,6 +545,10 @@ def guard_window(h, gen):
     path, elev = proc_info(win_pid(h))
     if path is None or path not in S.allowed:
         raise PermissionError("Window does not belong to an approved program (%s)." % (os.path.basename(path) if path else "unknown process"))
+    auto = S.auto
+    if auto and win_pid(h) not in auto["pids"]:
+        raise PermissionError("In an automatic session only windows of programs started by this session can be used "
+                              "(existing windows, possibly with your own content, are off limits).")
     if os.path.basename(path) in DENY_APPS:
         raise PermissionError("Program is on the deny list.")
     if elev or (elev is None and not self_elevated()):
@@ -949,14 +954,16 @@ def t_open_app(a, gen):
             raise PermissionError("The program is not (or no longer) approved.")
         if S.allowed[path] != digest or not os.path.isfile(path):
             raise PermissionError("The program file changed since you approved it; refusing to start it.")
-        subprocess.Popen([path], close_fds=True)  # exact approved path, no model-supplied arguments, no shell
+        proc = subprocess.Popen([path], close_fds=True)  # exact approved path, no model-supplied arguments, no shell
+        if S.auto:
+            S.auto["pids"].add(proc.pid)
     for _ in range(40):
         time.sleep(0.25)
         S.check(gen)
-        w = [x for x in allowed_windows() if x[1] == path]
+        w = [x for x in allowed_windows() if x[1] == path and (not S.auto or win_pid(x[0]) == proc.pid)]
         if w:
             return {"ok": True, "windows": [{"hwnd": int(h), "title": short_title(h)} for h, _, _ in w]}
-    return {"ok": False, "error": "No window appeared within 10 s."}
+    return {"ok": False, "error": "No window of the started process appeared within 10 s."}
 
 
 def bring_to_front(h):

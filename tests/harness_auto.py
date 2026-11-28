@@ -92,6 +92,48 @@ def wait_for(fn, secs=180):
     return False
 
 
+import ctypes
+from ctypes import wintypes as wt
+_u32 = ctypes.WinDLL("user32")
+_u32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_void_p]
+_u32.SendMessageW.restype = ctypes.c_ssize_t
+
+
+def find_windows_of(pid):
+    out = []
+    EN = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(h, _):
+        p = wt.DWORD()
+        _u32.GetWindowThreadProcessId(h, ctypes.byref(p))
+        t = ctypes.create_unicode_buffer(100)
+        _u32.GetWindowTextW(h, t, 100)
+        if p.value == pid and _u32.IsWindowVisible(h) and t.value:
+            out.append(h)
+        return True
+
+    _u32.EnumWindows(EN(cb), 0)
+    return out
+
+
+def read_edit(hwnd):
+    found = []
+    EN = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(w, _):
+        c = ctypes.create_unicode_buffer(64)
+        _u32.GetClassNameW(w, c, 64)
+        if c.value == "Edit":
+            n = _u32.SendMessageW(w, 0x000E, 0, None)
+            b = ctypes.create_unicode_buffer(n + 1)
+            _u32.SendMessageW(w, 0x000D, n + 1, ctypes.addressof(b))
+            found.append(b.value)
+        return True
+
+    _u32.EnumChildWindows(hwnd, EN(cb), 0)
+    return found[0] if found else ""
+
+
 def profile_state(srv, name):
     return next((p["state"] for p in srv.status()["profiles"] if p["name"] == name), None)
 
@@ -117,6 +159,8 @@ for f in (ENABLED, LOCK):
         backup[f] = open(f, "rb").read()
         os.remove(f)
 OUT = tempfile.mkdtemp(prefix="cu_out_")
+PRE_DIR = tempfile.mkdtemp(prefix="cu_pre_")
+open(os.path.join(PRE_DIR, "precious.txt"), "w").write("PRECIOUS-USER-TEXT")
 created = []
 servers = []
 
@@ -187,8 +231,22 @@ try:
     err, txt = a.call("write_window_text", name="x.txt")
     check("writing without a focused target is refused", err, txt)
 
+    # a window of the same program that already exists (with someone's content) must stay untouched
+    pre = subprocess.Popen([NOTEPAD, os.path.join(PRE_DIR, "precious.txt")])
+    time.sleep(2)
+    pre_hw = next((w for w in find_windows_of(pre.pid)), None)
+    check("setup: a pre-existing Notepad window with content exists", pre_hw is not None)
+    err, txt = a.call("list_windows")
+    check("list_windows shows no pre-existing window in an automatic session",
+          not err and pre_hw not in [w["hwnd"] for w in json.loads(txt)], txt[:120])
+    err, txt = a.call("focus_window", hwnd=pre_hw)
+    check("focus_window on a pre-existing window is refused", err and "started by this session" in txt, txt)
+    err, txt = a.call("window_state", hwnd=pre_hw)
+    check("window_state on a pre-existing window is refused", err and "started by this session" in txt, txt)
     err, txt = a.call("open_app", app="notepad.exe")
     check("open_app notepad inside the profile", not err and json.loads(txt)["ok"], txt)
+    check("open_app reports only the window of the process it started",
+          len(json.loads(txt)["windows"]) == 1 and json.loads(txt)["windows"][0]["hwnd"] != pre_hw, txt[:160])
     hw = json.loads(txt)["windows"][0]["hwnd"]
     err, txt = a.call("focus_window", hwnd=hw)
     check("focus_window", not err and json.loads(txt)["ok"], txt)
@@ -223,8 +281,10 @@ try:
     check("second typing call within the total limit works", not err, txt)
     err, txt = a.call("type_text", text="z" * 200)
     check("total typing limit is enforced", err and "total typing limit" in txt, txt)
+    check("the pre-existing window still holds only its own content", read_edit(pre_hw) == "PRECIOUS-USER-TEXT", read_edit(pre_hw))
     err, txt = a.call("end_session")
     check("task finished: end_session", not err)
+    pre.kill()
     st = a.status()
     check("after completion there is no lock and permissions are gone", st["automation_lock"] is None and st["approved_programs"] == [], st["session"])
     err, txt = a.call("start_auto_session", profile=GOOD)
@@ -264,11 +324,20 @@ try:
     err, txt = a.call("start_auto_session", profile=GOOD)
     check("session for the STOP test", not err, txt)
     rw = {}
-    tw = threading.Thread(target=lambda: rw.setdefault("r", a.call("wait", seconds=10)))
+    def keep_waiting():  # a long action that is still running whenever the human presses STOP
+        end = time.time() + 120
+        while time.time() < end:
+            err_, txt_ = a.call("wait", seconds=5)
+            if err_:
+                rw["r"] = (err_, txt_)
+                return
+        rw["r"] = (False, "no STOP within 120 s")
+
+    tw = threading.Thread(target=keep_waiting)
     tw.start()
     user_step("an automatic session is running - press STOP in the panel")
     check("user pressed STOP", wait_for(lambda: "stopped" in a.status()["session"]))
-    tw.join(15)
+    tw.join(30)
     check("the running action was cut short by STOP", rw["r"][0], rw["r"][1])
     st = a.status()
     check("after STOP: lock is set and permissions are gone", st["automation_lock"] == "stop" and st["approved_programs"] == [], st["automation_lock"])
@@ -324,6 +393,7 @@ finally:
         if f in backup:
             open(f, "wb").write(backup[f])
     shutil.rmtree(OUT, ignore_errors=True)
+    shutil.rmtree(PRE_DIR, ignore_errors=True)
 
 print("\nRESULT:", "ALL OK" if ok_all else "FAILURES", flush=True)
 sys.exit(0 if ok_all else 1)
